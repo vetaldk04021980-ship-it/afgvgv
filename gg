@@ -1,0 +1,601 @@
+/*
+Created 2016 by AlexGyver
+AlexGyver Home Labs Inc.
+
+ВЕРСИЯ 3.3 - ГЛУБОКИЙ СОН С СОХРАНЕНИЕМ ДАННЫХ
+- ИСПРАВЛЕНО: работа с EEPROM и битовыми полями
+- ИСПРАВЛЕНО: пробуждение только от датчиков и кнопки 2
+- ИСПРАВЛЕНО: удалён TimerOne, исправлены PCINT, убраны delay
+- ИСПРАВЛЕНО: корректный выход из настроек (мигание до сброса флага)
+- ИСПРАВЛЕНО: использование millis() в прерываниях, атомарное чтение lastPulseTime
+- ИСПРАВЛЕНО: маска сегментов для цифры 9
+- ИСПРАВЛЕНО: конфликт миганий в handleSetup (сдвиг setupTime)
+- ИСПРАВЛЕНО: задержки между записями EEPROM
+- ИСПРАВЛЕНО: сброс blinkTime/blinkState при нажатии кнопок в настройке
+- ИСПРАВЛЕНО: направление вычисляется по состоянию датчиков в прерывании (аппаратный квадратурный метод)
+- ИСПРАВЛЕНО: удалена лишняя инверсия направления для датчика B
+- ИСПРАВЛЕНО: очистка флага PCIF0 после пробуждения для предотвращения зависания от дребезга кнопки
+- ИСПРАВЛЕНО: хранение дистанции в uint32_t (миллиметры) для сохранения точности при больших пробегах
+- ИСПРАВЛЕНО: ограничение разряда сотен метров в updateDisplay (meters/100)%10 для корректного отображения после 999 метров
+*/
+
+//-----------дисплей-----------
+#include <GyverTM1637.h>
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/sleep.h>
+#include <EEPROM.h>
+
+// Определение пинов для дисплея
+#define DISP_CLK 6
+#define DISP_DIO 5
+
+// Остальные пины
+#define BUTT_GND 9
+#define BUTT_PIN_1 10
+#define BUTT_PIN_2 12
+#define SENS_VCC 2
+
+// Пины датчиков
+#define SENS_PIN_A 3
+#define SENS_PIN_B 11
+#define SENS_A_MASK (1 << 3)      // PD3 (INT1)
+#define SENS_B_MASK (1 << PB3)    // PB3 (PCINT3)
+#define SENS_A_PORT PIND
+#define SENS_B_PORT PINB
+
+// Константы
+const unsigned long DEBOUNCE_DELAY = 230;
+const unsigned long MIN_PULSE_INTERVAL = 2;
+const unsigned long SETUP_TIMEOUT = 5000;
+const unsigned long DISPLAY_REFRESH = 150;
+const unsigned long SLEEP_TIMEOUT = 300000;      // 5 минут
+const unsigned long DEEP_SLEEP_TIMEOUT = 600000; // 10 минут
+const float MAX_SPEED = 70.0;
+const float MIN_WHEEL = 0.60;
+const float MAX_WHEEL = 0.70;
+const float DEF_WHEEL = 0.60;
+const float STEP_WHEEL = 0.005;
+
+// Адреса EEPROM (для uint32_t distance_mm используем 4 байта)
+const int EEPROM_ADDR_WHEEL = 0;
+const int EEPROM_ADDR_DISTANCE = 10;   // 4 байта, занимает 10..13
+const int EEPROM_ADDR_LAST_TURN = 20;  // 4 байта, занимает 20..23
+const int EEPROM_ADDR_DIRECTION = 30;  // 1 байт
+
+// Таблица сегментов
+const uint8_t SEGMENTS[11] PROGMEM = {
+  0b00111111, 0b00000110, 0b01011011, 0b01001111,
+  0b01100110, 0b01101101, 0b01111101, 0b00000111,
+  0b01111111, 0b01101111, 0b00000000
+};
+
+// Глобальные объекты
+GyverTM1637 disp(DISP_CLK, DISP_DIO);
+
+// Структуры данных (volatile для доступа из прерываний)
+volatile struct {
+  unsigned long lastTurn;
+  unsigned long lastPulseTime[2];
+  unsigned long activity;
+} timers = {0, {0,0}, 0};
+
+volatile struct {
+  uint32_t distance_mm;  // Дистанция в миллиметрах (uint32_t для точности)
+  float speed;
+  float wheelLen;
+  float arcLen;
+} data = {0, 0, DEF_WHEEL, 0};
+
+volatile struct {
+  uint8_t aState : 1;
+  uint8_t bState : 1;
+  uint8_t aFired : 1;
+  uint8_t bFired : 1;
+  uint8_t sleep : 1;
+  uint8_t updateFlag : 1;
+  uint8_t setup : 1;
+} flags = {1,1,0,0,0,0,0};
+
+// Направление, вычисленное в прерывании (0 – назад, 1 – вперёд)
+volatile uint8_t currentDirection = 1;
+
+// Обычные переменные
+unsigned long lastDisplay = 0;
+unsigned long setupTime = 0;
+unsigned long blinkTime = 0;
+uint8_t blinkState = 0;
+uint16_t minInterval = 0;
+float tempWheelLen;
+volatile bool wakeUpFlag = false;
+float wheelToSave;
+
+// Переменные для неблокирующих миганий
+unsigned long resetBlinkTime = 0;
+bool resetBlinkActive = false;
+uint8_t resetBlinkCount = 0;
+
+unsigned long setupExitBlinkTime = 0;
+bool setupExitBlinkActive = false;
+uint8_t setupExitBlinkCount = 0;
+
+// Временные переменные для EEPROM
+uint32_t saveDistance_mm;
+unsigned long saveLastTurn;
+uint8_t saveDirection;
+
+// Прототипы функций
+void processSensor(unsigned long now, uint8_t dir);
+void updateDisplay();
+void showWheel();
+void checkButtons(unsigned long now);
+void handleSetup(unsigned long now);
+void handleBlink(unsigned long now);
+void goToDeepSleep();
+void restoreDataAfterSleep();
+void saveDataBeforeSleep();
+
+// ============= ПРЕРЫВАНИЯ =============
+ISR(INT1_vect) {
+  static uint8_t lastAState = 1;
+  uint8_t newState = (SENS_A_PORT & SENS_A_MASK) ? 1 : 0;
+  
+  if (newState != lastAState) {
+    lastAState = newState;
+    if (newState == 0) {
+      flags.aFired = 1;
+      timers.lastPulseTime[0] = millis();
+      currentDirection = (SENS_B_PORT & SENS_B_MASK) ? 1 : 0;
+      wakeUpFlag = true;
+    }
+  }
+}
+
+ISR(PCINT0_vect) {
+  static uint8_t lastBState = 1;
+  static uint8_t lastButtonState = 1;
+  
+  uint8_t pinb = PINB;
+  
+  // Датчик B (PB3)
+  uint8_t newB = (pinb & SENS_B_MASK) ? 1 : 0;
+  if (newB != lastBState) {
+    lastBState = newB;
+    if (newB == 0) {
+      flags.bFired = 1;
+      timers.lastPulseTime[1] = millis();
+      currentDirection = (SENS_A_PORT & SENS_A_MASK) ? 0 : 1;
+      wakeUpFlag = true;
+    }
+  }
+  
+  // Кнопка 2 (PB4) – только для пробуждения
+  uint8_t newButton = (pinb & (1 << PB4)) ? 1 : 0;
+  if (newButton != lastButtonState) {
+    lastButtonState = newButton;
+    if (newButton == 0) {
+      wakeUpFlag = true;
+    }
+  }
+}
+
+// ============= ФУНКЦИИ СОХРАНЕНИЯ =============
+void saveDataBeforeSleep() {
+  cli();
+  saveDistance_mm = data.distance_mm;
+  saveLastTurn = timers.lastTurn;
+  saveDirection = currentDirection;
+  sei();
+  
+  EEPROM.put(EEPROM_ADDR_DISTANCE, saveDistance_mm);
+  delay(5);
+  EEPROM.put(EEPROM_ADDR_LAST_TURN, saveLastTurn);
+  delay(5);
+  EEPROM.put(EEPROM_ADDR_DIRECTION, saveDirection);
+  delay(5);
+}
+
+void restoreDataAfterSleep() {
+  uint32_t tempDist;
+  unsigned long tempTurn;
+  uint8_t tempDir;
+  EEPROM.get(EEPROM_ADDR_DISTANCE, tempDist);
+  EEPROM.get(EEPROM_ADDR_LAST_TURN, tempTurn);
+  EEPROM.get(EEPROM_ADDR_DIRECTION, tempDir);
+  
+  cli();
+  if (tempDist < 4000000000UL) data.distance_mm = tempDist;
+  if (tempTurn > 0 && tempTurn < 4000000000UL) timers.lastTurn = tempTurn;
+  if (tempDir == 0 || tempDir == 1) currentDirection = tempDir;
+  sei();
+  
+  flags.updateFlag = 1;
+  updateDisplay();
+}
+
+// ============= ГЛУБОКИЙ СОН =============
+void goToDeepSleep() {
+  saveDataBeforeSleep();
+  ADCSRA &= ~(1 << ADEN);
+  disp.clear();
+  disp.brightness(0);
+  
+  cli();
+  EIMSK &= ~(1 << INT1);
+  PCICR &= ~(1 << PCIE0);
+  PCICR &= ~(1 << PCIE1);
+  
+  EICRA |= (1 << ISC10);
+  EIMSK |= (1 << INT1);
+  PCICR |= (1 << PCIE0);
+  PCMSK0 |= (1 << PCINT3);   // датчик B
+  PCMSK0 |= (1 << PCINT4);   // кнопка 2 (пин 12)
+  
+  wakeUpFlag = false;
+  set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+  sleep_enable();
+  sleep_bod_disable();
+  sei();
+  sleep_cpu();
+  sleep_disable();
+  
+  cli();
+  ADCSRA |= (1 << ADEN);
+  PCMSK0 &= ~(1 << PCINT4);  // отключаем кнопку от прерываний
+  PCMSK0 |= (1 << PCINT3);
+  PCICR |= (1 << PCIE0);
+  EIMSK |= (1 << INT1);
+  
+  // Очищаем флаг прерывания порта B, чтобы отбросить дребезг кнопки после пробуждения
+  PCIFR |= (1 << PCIF0);
+  sei();
+  
+  restoreDataAfterSleep();
+  disp.brightness(7);
+  disp.clear();
+  flags.sleep = 0;
+  flags.updateFlag = 1;
+  timers.activity = millis();
+}
+
+// ============= SETUP =============
+void setup() {
+  pinMode(SENS_PIN_A, INPUT_PULLUP);
+  pinMode(SENS_PIN_B, INPUT_PULLUP);
+  pinMode(BUTT_PIN_1, INPUT_PULLUP);
+  pinMode(BUTT_PIN_2, INPUT_PULLUP);
+  pinMode(BUTT_GND, OUTPUT);
+  pinMode(SENS_VCC, OUTPUT);
+  digitalWrite(BUTT_GND, LOW);
+  digitalWrite(SENS_VCC, HIGH);
+  
+  disp.clear();
+  disp.brightness(7);
+  
+  EEPROM.get(EEPROM_ADDR_WHEEL, tempWheelLen);
+  if (isnan(tempWheelLen) || tempWheelLen < MIN_WHEEL || tempWheelLen > MAX_WHEEL) {
+    cli();
+    data.wheelLen = DEF_WHEEL;
+    data.arcLen = DEF_WHEEL;
+    sei();
+    minInterval = (uint16_t)((DEF_WHEEL * 3600) / (MAX_SPEED * 1000));
+  } else {
+    cli();
+    data.wheelLen = tempWheelLen;
+    data.arcLen = tempWheelLen;
+    sei();
+    minInterval = (uint16_t)((tempWheelLen * 3600) / (MAX_SPEED * 1000));
+  }
+  
+  uint32_t savedDist;
+  EEPROM.get(EEPROM_ADDR_DISTANCE, savedDist);
+  if (savedDist < 4000000000UL) {
+    cli();
+    data.distance_mm = savedDist;
+    sei();
+  }
+  
+  cli();
+  EICRA |= (1 << ISC10);
+  EIMSK |= (1 << INT1);
+  PCICR |= (1 << PCIE0);
+  PCMSK0 |= (1 << PCINT3);
+  sei();
+  
+  timers.activity = millis();
+  flags.updateFlag = 1;
+}
+
+// ============= LOOP =============
+void loop() {
+  unsigned long now = millis();
+  
+  // Атомарное копирование данных из прерываний
+  unsigned long pulse0, pulse1;
+  uint8_t dir;
+  cli();
+  pulse0 = timers.lastPulseTime[0];
+  pulse1 = timers.lastPulseTime[1];
+  dir = currentDirection;
+  sei();
+  
+  // Обработка датчика A
+  if (flags.aFired) {
+    flags.aFired = 0;
+    if (now - pulse0 > MIN_PULSE_INTERVAL) {
+      processSensor(now, dir);
+    }
+  }
+  
+  // Обработка датчика B – направление уже согласовано
+  if (flags.bFired) {
+    flags.bFired = 0;
+    if (now - pulse1 > MIN_PULSE_INTERVAL) {
+      processSensor(now, dir);
+    }
+  }
+  
+  // Обновление активности
+  if (flags.aFired || flags.bFired || flags.updateFlag) {
+    timers.activity = now;
+  }
+  
+  // Режимы
+  if (flags.setup) {
+    handleSetup(now);
+  } else {
+    if (!flags.sleep && !flags.setup && now - timers.activity > DEEP_SLEEP_TIMEOUT) {
+      goToDeepSleep();
+    }
+    else if (!flags.sleep && now - timers.activity > SLEEP_TIMEOUT) {
+      disp.clear();
+      flags.sleep = 1;
+    }
+    
+    if (!resetBlinkActive && !setupExitBlinkActive && flags.updateFlag && !flags.sleep && now - lastDisplay > DISPLAY_REFRESH) {
+      flags.updateFlag = 0;
+      lastDisplay = now;
+      updateDisplay();
+    }
+  }
+  
+  // Кнопки
+  static unsigned long lastButtons = 0;
+  if (now - lastButtons > 20) {
+    lastButtons = now;
+    checkButtons(now);
+  }
+  
+  handleBlink(now);
+  delay(1);
+}
+
+// ============= ОБРАБОТКА НЕБЛОКИРУЮЩИХ МИГАНИЙ =============
+inline void handleBlink(unsigned long now) {
+  if (resetBlinkActive) {
+    if (now - resetBlinkTime > 50) {
+      resetBlinkTime = now;
+      if (resetBlinkCount < 4) {
+        if (resetBlinkCount % 2 == 0) updateDisplay();
+        else disp.clear();
+        resetBlinkCount++;
+      } else {
+        resetBlinkActive = false;
+        resetBlinkCount = 0;
+        updateDisplay();
+      }
+    }
+  }
+  
+  if (setupExitBlinkActive) {
+    if (now - setupExitBlinkTime > 200) {
+      setupExitBlinkTime = now;
+      if (setupExitBlinkCount < 6) {
+        if (setupExitBlinkCount % 2 == 0) updateDisplay();
+        else disp.clear();
+        setupExitBlinkCount++;
+      } else {
+        setupExitBlinkActive = false;
+        setupExitBlinkCount = 0;
+        flags.setup = 0;
+        flags.updateFlag = 1;
+        updateDisplay();
+      }
+    }
+  }
+}
+
+// ============= ОБРАБОТКА ДАТЧИКОВ =============
+inline void processSensor(unsigned long now, uint8_t dir) {
+  uint16_t diff = now - timers.lastTurn;
+  if (diff >= DEBOUNCE_DELAY && diff >= minInterval) {
+    if (diff) {
+      float arcLen;
+      cli();
+      arcLen = data.arcLen;
+      sei();
+      data.speed = (arcLen * 3600.0) / (diff * 1000.0);
+    }
+    timers.lastTurn = now;
+    
+    // Шаг в миллиметрах (округление для целочисленного накопления)
+    uint32_t step_mm = (uint32_t)(data.arcLen * 1000.0f + 0.5f);
+    if (dir) {
+      cli();
+      data.distance_mm += step_mm;
+      sei();
+    } else {
+      cli();
+      data.distance_mm -= step_mm;
+      sei();
+    }
+    flags.updateFlag = 1;
+    timers.activity = now;
+    flags.sleep = 0;
+  }
+}
+
+// ============= ДИСПЛЕЙ =============
+inline void updateDisplay() {
+  uint32_t dist_mm;
+  cli();
+  dist_mm = data.distance_mm;
+  sei();
+  
+  // Переводим в метры с десятыми (для отображения одной десятой)
+  float dist_m = dist_mm / 1000.0f;
+  if (dist_m < 0) dist_m = -dist_m;
+  
+  uint32_t meters = (uint32_t)dist_m;
+  uint8_t hundreds = (meters / 100) % 10;   // ИСПРАВЛЕНО: добавлен % 10
+  uint8_t tens = (meters / 10) % 10;
+  uint8_t units = meters % 10;
+  uint8_t tenths = (uint8_t)((dist_m - meters) * 10);
+  
+  uint8_t digits[4] = {
+    (hundreds > 0) ? hundreds : 10,
+    (hundreds > 0 || tens > 0) ? tens : 10,
+    units,
+    tenths
+  };
+  uint8_t segments[4];
+  for (uint8_t i = 0; i < 4; i++) {
+    segments[i] = (digits[i] < 10) ? pgm_read_byte(&SEGMENTS[digits[i]]) : 0x00;
+  }
+  segments[2] |= 0x80;
+  disp.displayByte(segments);
+}
+
+inline void showWheel() {
+  float wheelLen;
+  cli();
+  wheelLen = data.wheelLen;
+  sei();
+  uint16_t cm = (uint16_t)(wheelLen * 100 + 0.5);
+  uint8_t digits[4] = {cm / 100, (cm / 10) % 10, cm % 10, 10};
+  uint8_t segments[4];
+  for (uint8_t i = 0; i < 4; i++) {
+    segments[i] = (digits[i] < 10) ? pgm_read_byte(&SEGMENTS[digits[i]]) : 0x00;
+  }
+  segments[1] |= 0x80;
+  disp.displayByte(segments);
+}
+
+// ============= КНОПКИ =============
+inline void checkButtons(unsigned long now) {
+  static uint8_t lastBtn = 0xFF;
+  static unsigned long pressTime[2] = {0,0};
+  static uint8_t pressed[2] = {0,0};
+  static unsigned long lastSetupPress = 0;
+  
+  uint8_t curr = 0;
+  if (digitalRead(BUTT_PIN_2) == LOW) curr |= 0x02;
+  if (digitalRead(BUTT_PIN_1) == LOW) curr |= 0x01;
+  
+  if (resetBlinkActive || setupExitBlinkActive) {
+    lastBtn = curr;
+    return;
+  }
+  
+  if (flags.setup) {
+    if (digitalRead(BUTT_PIN_1) == LOW && now - lastSetupPress > 300) {
+      lastSetupPress = now;
+      float currentWheel;
+      cli();
+      currentWheel = data.wheelLen;
+      sei();
+      float newWheel = currentWheel + STEP_WHEEL;
+      if (newWheel > MAX_WHEEL) newWheel = MAX_WHEEL;
+      cli();
+      data.wheelLen = newWheel;
+      data.arcLen = newWheel;
+      sei();
+      wheelToSave = newWheel;
+      minInterval = (uint16_t)((newWheel * 3600) / (MAX_SPEED * 1000));
+      setupTime = now;
+      blinkTime = now;
+      blinkState = true;
+      showWheel();
+    }
+    if (digitalRead(BUTT_PIN_2) == LOW && now - lastSetupPress > 300) {
+      lastSetupPress = now;
+      float currentWheel;
+      cli();
+      currentWheel = data.wheelLen;
+      sei();
+      float newWheel = currentWheel - STEP_WHEEL;
+      if (newWheel < MIN_WHEEL) newWheel = MIN_WHEEL;
+      cli();
+      data.wheelLen = newWheel;
+      data.arcLen = newWheel;
+      sei();
+      wheelToSave = newWheel;
+      minInterval = (uint16_t)((newWheel * 3600) / (MAX_SPEED * 1000));
+      setupTime = now;
+      blinkTime = now;
+      blinkState = true;
+      showWheel();
+    }
+    lastBtn = curr;
+    return;
+  }
+  
+  if (curr != lastBtn) {
+    if ((curr & 0x01) != (lastBtn & 0x01)) {
+      if (!(curr & 0x01)) {
+        pressed[0] = 1;
+        pressTime[0] = now;
+      } else if (pressed[0] && (now - pressTime[0] > 50)) {
+        cli();
+        data.distance_mm = 0;
+        sei();
+        flags.updateFlag = 1;
+        EEPROM.put(EEPROM_ADDR_DISTANCE, (uint32_t)0);
+        delay(5);
+        resetBlinkActive = true;
+        resetBlinkTime = now;
+        resetBlinkCount = 0;
+        pressed[0] = 0;
+      }
+    }
+    if ((curr & 0x02) != (lastBtn & 0x02)) {
+      if (!(curr & 0x02)) {
+        pressed[1] = 1;
+        pressTime[1] = now;
+      } else if (pressed[1] && (now - pressTime[1]) >= 1000) {
+        if (flags.sleep) {
+          flags.sleep = 0;
+          timers.activity = now;
+          updateDisplay();
+        }
+        flags.setup = 1;
+        setupTime = now;
+        wheelToSave = data.wheelLen;
+        blinkTime = now;
+        blinkState = true;
+        showWheel();
+        pressed[1] = 0;
+      }
+    }
+    lastBtn = curr;
+  }
+}
+
+// ============= РЕЖИМ НАСТРОЙКИ =============
+inline void handleSetup(unsigned long now) {
+  if (now - blinkTime > 500) {
+    blinkTime = now;
+    blinkState = !blinkState;
+    if (blinkState) showWheel();
+    else disp.clear();
+  }
+  
+  if (!setupExitBlinkActive && (now - setupTime > SETUP_TIMEOUT)) {
+    EEPROM.put(EEPROM_ADDR_WHEEL, wheelToSave);
+    delay(5);
+    setupExitBlinkActive = true;
+    setupExitBlinkTime = now;
+    setupExitBlinkCount = 0;
+    setupTime = now + 1000000;
+  }
+}
